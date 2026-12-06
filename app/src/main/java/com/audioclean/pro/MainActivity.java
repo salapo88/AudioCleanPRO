@@ -173,4 +173,88 @@ public class MainActivity extends Activity {
                 header.put("data".getBytes(java.nio.charset.StandardCharsets.US_ASCII)).putInt((int)totalBytes);
                 pcmFile.write(header.array());
             }
-            OutputStream destStream = getContentResolver().
+                        OutputStream destStream = getContentResolver().openOutputStream(output);
+            if (destStream == null) throw new IOException("Impossible de créer le fichier de sortie.");
+            try (InputStream in = new BufferedInputStream(new java.io.FileInputStream(temp), 65536);
+                 OutputStream out = new BufferedOutputStream(destStream, 65536)) {
+                byte[] copy = new byte[65536]; int n;
+                while ((n = in.read(copy)) != -1) out.write(copy, 0, n);
+            }
+            say("Terminé : audio décodé, nettoyé et exporté en WAV.");
+        } catch (Exception e) {
+            say("Erreur audio : " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        } finally {
+            try { extractor.release(); } catch (Exception ignored) {}
+            if (decoder != null) { try { decoder.stop(); } catch (Exception ignored) {} try { decoder.release(); } catch (Exception ignored) {} }
+            if (temp != null) temp.delete();
+        }
+    }
+
+    private void processWav(Uri input,Uri output){
+        try {
+            say("Analyse du WAV…");
+            try(InputStream rawIn=getContentResolver().openInputStream(input);
+                OutputStream rawOut=getContentResolver().openOutputStream(output)) {
+                if(rawIn==null||rawOut==null) throw new IOException("Ouverture du fichier impossible");
+                DataInputStream in=new DataInputStream(new BufferedInputStream(rawIn,65536));
+                BufferedOutputStream out=new BufferedOutputStream(rawOut,65536);
+                byte[] riff=new byte[12]; readFully(in,riff);
+                if(!ascii(riff,0,"RIFF")||!ascii(riff,8,"WAVE")) throw new IOException("Ce fichier n'est pas un WAV RIFF");
+                int rate=0,channels=0,bits=0,format=0; long dataSize=-1;
+                while(true){
+                    byte[] chunk=new byte[8]; readFully(in,chunk);
+                    String id=new String(chunk,0,4,java.nio.charset.StandardCharsets.US_ASCII);
+                    long size=u32le(chunk,4);
+                    if("fmt ".equals(id)){
+                        if(size<16||size>65536) throw new IOException("Bloc WAV invalide");
+                        byte[] fmt=new byte[(int)size]; readFully(in,fmt);
+                        format=u16le(fmt,0); if(format==0xFFFE&&fmt.length>=26) format=u16le(fmt,24); channels=u16le(fmt,2); rate=(int)u32le(fmt,4); bits=u16le(fmt,14);
+                    } else if("data".equals(id)) { dataSize=size; break; }
+                    else skipFully(in,size);
+                    if((size&1)==1) in.read();
+                }
+                if(format!=1||bits!=16||(channels!=1&&channels!=2)||rate<8000||dataSize<0)
+                    throw new IOException("Format requis : WAV PCM 16 bits mono/stéréo");
+                if(dataSize>0xffffffffL-36) throw new IOException("Fichier WAV trop volumineux pour le format WAV classique");
+                writeWavHeader(out,rate,channels,dataSize);
+                int gain=strength.getProgress();
+                byte[] buf=new byte[65536]; long remaining=dataSize,done=0; double noiseFloor=120.0;
+                while(remaining>0){
+                    int want=(int)Math.min(buf.length,remaining); want-=want%2;
+                    if(want==0) break;
+                    int got=readSome(in,buf,want); if(got<=0) throw new IOException("Fichier audio tronqué"); got-=got%2;
+                    for(int i=0;i<got;i+=2){
+                        int sample=(short)((buf[i]&255)|((buf[i+1]&255)<<8));
+                        double abs=Math.abs(sample);
+                        noiseFloor=noiseFloor*0.9995+Math.min(abs,noiseFloor*2.0)*0.0005;
+                        double threshold=noiseFloor*(0.8+gain/22.0);
+                        if(abs<threshold){ double factor=abs/Math.max(1.0,threshold); sample=(int)(sample*factor); }
+                        buf[i]=(byte)sample; buf[i+1]=(byte)(sample>>8);
+                    }
+                    out.write(buf,0,got); remaining-=got; done+=got;
+                    if((done&0x3fffff)<got) say("Nettoyage en cours… "+(done*100/dataSize)+" %");
+                }
+                out.flush();
+            }
+            say("Terminé : WAV nettoyé, traité progressivement sans charger tout l'audio en mémoire.");
+        } catch(Exception e){ say("Erreur : "+e.getMessage()); }
+    }
+    private static boolean ascii(byte[] b,int p,String s){for(int i=0;i<s.length();i++)if(b[p+i]!=(byte)s.charAt(i))return false;return true;}
+    private static long u32le(byte[] b,int p){return (b[p]&255L)|((b[p+1]&255L)<<8)|((b[p+2]&255L)<<16)|((b[p+3]&255L)<<24);}
+    private static int u16le(byte[] b,int p){return (b[p]&255)|((b[p+1]&255)<<8);}
+    private static void readFully(InputStream in,byte[] b)throws IOException{int p=0;while(p<b.length){int n=in.read(b,p,b.length-p);if(n<0)throw new IOException("En-tête WAV incomplet");p+=n;}}
+    private static int readSome(InputStream in,byte[] b,int len)throws IOException{int p=0;while(p<len){int n=in.read(b,p,len-p);if(n<0)break;p+=n;}return p;}
+    private static void skipFully(InputStream in,long n)throws IOException{while(n>0){long k=in.skip(n);if(k<=0){if(in.read()<0)throw new IOException("Fichier WAV incomplet");k=1;}n-=k;}}
+    private static void writeWavHeader(OutputStream out,int rate,int ch,long data)throws IOException{
+        ByteBuffer h=ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+        h.put("RIFF".getBytes(java.nio.charset.StandardCharsets.US_ASCII)).putInt((int)(36+data));
+        h.put("WAVEfmt ".getBytes(java.nio.charset.StandardCharsets.US_ASCII)).putInt(16).putShort((short)1).putShort((short)ch).putInt(rate).putInt(rate*ch*2).putShort((short)(ch*2)).putShort((short)16);
+        h.put("data".getBytes(java.nio.charset.StandardCharsets.US_ASCII)).putInt((int)data);out.write(h.array());
+    }
+    private void startLive(){if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},REQ_MIC);return;}if(live)return;live=true;liveWorker.execute(()->liveLoop());say("Microphone actif. Utilise un casque pour éviter le retour audio.");}
+    @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(r==REQ_MIC&&g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED)startLive();}
+    private void liveLoop(){int rate=16000,min=AudioRecord.getMinBufferSize(rate,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT);short[] buf=new short[Math.max(512,min/2)];try{recorder=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,rate,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT,buf.length*2);player=new AudioTrack(3,rate,AudioFormat.CHANNEL_OUT_MONO,AudioFormat.ENCODING_PCM_16BIT,buf.length*2,AudioTrack.MODE_STREAM);recorder.startRecording();player.play();double floor=150;while(live){int n=recorder.read(buf,0,buf.length);if(n>0){double rms=0;for(int i=0;i<n;i++)rms+=(double)buf[i]*buf[i];rms=Math.sqrt(rms/n);floor=floor*.995+Math.min(rms,floor*1.5)*.005;double gate=floor*(1.0+strength.getProgress()/18.0);for(int i=0;i<n;i++){double a=Math.abs((int)buf[i]);if(a<gate)buf[i]=(short)(buf[i]*(a/Math.max(1,gate)));}player.write(buf,0,n);}}}catch(Exception e){say("Microphone : "+e.getMessage());}finally{live=false;try{if(recorder!=null){recorder.stop();recorder.release();}}catch(Exception ignored){}try{if(player!=null){player.stop();player.release();}}catch(Exception ignored){}recorder=null;player=null;}}
+    private void stopLive(){live=false;say("Microphone arrêté.");}
+    private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
+    @Override protected void onDestroy(){live=false;worker.shutdown();liveWorker.shutdown();super.onDestroy();}
+}
